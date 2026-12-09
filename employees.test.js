@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('child_process');
 const http = require('http');
-const path = require('path');
+const mysql = require('mysql2/promise');
 
 function waitForServer(port, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
@@ -29,9 +29,9 @@ function waitForServer(port, timeoutMs = 10000) {
   });
 }
 
-function requestJson(port, method, pathName, payload) {
+function requestJson(port, method, pathName, payload = null, token = null) {
   return new Promise((resolve, reject) => {
-    const data = payload ? JSON.stringify(payload) : null;
+    const data = payload !== null ? JSON.stringify(payload) : null;
     const options = {
       hostname: '127.0.0.1',
       port,
@@ -40,7 +40,11 @@ function requestJson(port, method, pathName, payload) {
       headers: {}
     };
 
-    if (data) {
+    if (token) {
+      options.headers.Authorization = `Bearer ${token}`;
+    }
+
+    if (data !== null) {
       options.headers['Content-Type'] = 'application/json';
       options.headers['Content-Length'] = Buffer.byteLength(data);
     }
@@ -52,23 +56,26 @@ function requestJson(port, method, pathName, payload) {
       });
       res.on('end', () => {
         try {
-          resolve(body ? JSON.parse(body) : {});
+          resolve({
+            status: res.statusCode,
+            body: body ? JSON.parse(body) : {}
+          });
         } catch (error) {
-          reject(error);
+          reject(new Error(`Invalid JSON response (${res.statusCode}): ${body}`));
         }
       });
     });
 
     req.on('error', reject);
-    if (data) req.write(data);
+    if (data !== null) req.write(data);
     req.end();
   });
 }
 
-test('employee CRUD endpoints work', async () => {
+test('employee CRUD endpoints work with auth and validation (in-memory)', async () => {
   const port = 4102;
   const serverProcess = spawn(process.execPath, ['server.js'], {
-    cwd: path.join(__dirname, '..'),
+    cwd: __dirname,
     env: {
       ...process.env,
       PORT: String(port),
@@ -84,33 +91,152 @@ test('employee CRUD endpoints work', async () => {
   try {
     await waitForServer(port, 10000);
 
+    // Unauthenticated requests should return 401
+    const unauth = await requestJson(port, 'GET', '/api/employees');
+    assert.equal(unauth.status, 401);
+
+    const auth = await requestJson(port, 'POST', '/api/register', {
+      name: 'Admin User',
+      email: 'admin@example.com',
+      password: 'Password123!'
+    });
+    assert.equal(auth.status, 201);
+    assert.ok(auth.body.token);
+    const token = auth.body.token;
+
+    // Invalid employee payload -> 400
+    const badCreate = await requestJson(port, 'POST', '/api/employees', {
+      name: 'Ali Khan',
+      email: 'invalid-email',
+      salary: -100
+    }, token);
+    assert.equal(badCreate.status, 400);
+
+    // Create employee
     const created = await requestJson(port, 'POST', '/api/employees', {
       name: 'Ali Khan',
       age: 30,
       email: 'ali@example.com',
       salary: 50000,
       city: 'Karachi'
-    });
+    }, token);
+    assert.equal(created.status, 201);
+    assert.equal(created.body.name, 'Ali Khan');
+    assert.equal(created.body.email, 'ali@example.com');
+    assert.equal(created.body.salary, 50000);
+    assert.ok(created.body.id);
 
-    assert.equal(created.name, 'Ali Khan');
-    assert.equal(created.email, 'ali@example.com');
-    assert.ok(created.id);
+    // Read list and single
+    const list = await requestJson(port, 'GET', '/api/employees', null, token);
+    assert.equal(list.status, 200);
+    assert.ok(Array.isArray(list.body));
+    assert.ok(list.body.some((employee) => employee.id === created.body.id));
 
-    const list = await requestJson(port, 'GET', '/api/employees');
-    assert.ok(Array.isArray(list));
-    assert.ok(list.some((employee) => employee.id === created.id));
+    const single = await requestJson(port, 'GET', `/api/employees/${created.body.id}`, null, token);
+    assert.equal(single.status, 200);
+    assert.equal(single.body.id, created.body.id);
 
-    const updated = await requestJson(port, 'PUT', `/api/employees/${created.id}`, {
-      ...created,
+    const invalidId = await requestJson(port, 'PUT', '/api/employees/not-a-number', { name: 'X' }, token);
+    assert.equal(invalidId.status, 400);
+
+    // Update employee (including 0 salary edge case -> then 55000)
+    const updatedZero = await requestJson(port, 'PUT', `/api/employees/${created.body.id}`, {
+      salary: 0
+    }, token);
+    assert.equal(updatedZero.status, 200);
+    assert.equal(updatedZero.body.salary, 0);
+
+    const updated = await requestJson(port, 'PUT', `/api/employees/${created.body.id}`, {
+      ...created.body,
       salary: 55000,
       city: 'Lahore'
-    });
-    assert.equal(updated.salary, 55000);
-    assert.equal(updated.city, 'Lahore');
+    }, token);
+    assert.equal(updated.status, 200);
+    assert.equal(updated.body.salary, 55000);
+    assert.equal(updated.body.city, 'Lahore');
 
-    const removed = await requestJson(port, 'DELETE', `/api/employees/${created.id}`);
-    assert.equal(removed.deleted, true);
+    // Delete employee
+    const removed = await requestJson(port, 'DELETE', `/api/employees/${created.body.id}`, null, token);
+    assert.equal(removed.status, 200);
+    assert.equal(removed.body.deleted, true);
+
+    const removedAgain = await requestJson(port, 'DELETE', `/api/employees/${created.body.id}`, null, token);
+    assert.equal(removedAgain.status, 404);
   } finally {
     serverProcess.kill('SIGTERM');
+  }
+});
+
+test('employee CRUD endpoints persist to local MySQL with numeric salary', async () => {
+  const port = 4104;
+  const uniqueEmail = `mysql-emp-admin-${Date.now()}@example.com`;
+  let createdEmployeeId = null;
+  const serverProcess = spawn(process.execPath, ['server.js'], {
+    cwd: __dirname,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      DB_HOST: 'localhost',
+      DB_USER: 'root',
+      DB_PASSWORD: '',
+      DB_NAME: 'luxehaus',
+      JWT_SECRET: 'test-secret'
+    },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  try {
+    await waitForServer(port, 10000);
+
+    const auth = await requestJson(port, 'POST', '/api/register', {
+      name: 'MySQL Admin',
+      email: uniqueEmail,
+      password: 'Password123!'
+    });
+    assert.equal(auth.status, 201);
+    const token = auth.body.token;
+
+    const created = await requestJson(port, 'POST', '/api/employees', {
+      name: 'Sara Malik',
+      age: 28,
+      email: 'sara.malik@example.com',
+      salary: 75000.5,
+      city: 'Islamabad'
+    }, token);
+    assert.equal(created.status, 201);
+    createdEmployeeId = created.body.id;
+
+    const list = await requestJson(port, 'GET', '/api/employees', null, token);
+    assert.equal(list.status, 200);
+    const found = list.body.find((e) => e.id === createdEmployeeId);
+    assert.ok(found);
+    assert.equal(typeof found.salary, 'number');
+    assert.equal(found.salary, 75000.5);
+
+    const updated = await requestJson(port, 'PUT', `/api/employees/${createdEmployeeId}`, {
+      salary: 82000,
+      city: 'Karachi'
+    }, token);
+    assert.equal(updated.status, 200);
+    assert.equal(updated.body.salary, 82000);
+    assert.equal(updated.body.city, 'Karachi');
+
+    const removed = await requestJson(port, 'DELETE', `/api/employees/${createdEmployeeId}`, null, token);
+    assert.equal(removed.status, 200);
+    assert.equal(removed.body.deleted, true);
+    createdEmployeeId = null;
+  } finally {
+    serverProcess.kill('SIGTERM');
+    const conn = await mysql.createConnection({
+      host: 'localhost',
+      user: 'root',
+      password: '',
+      database: 'luxehaus'
+    });
+    if (createdEmployeeId) {
+      await conn.execute('DELETE FROM employees WHERE id = ?', [createdEmployeeId]);
+    }
+    await conn.execute('DELETE FROM users WHERE email = ?', [uniqueEmail]);
+    await conn.end();
   }
 });
