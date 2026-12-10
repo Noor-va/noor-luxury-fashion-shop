@@ -5819,7 +5819,135 @@ We're here to help you 24/7 with your luxury shopping experience.
       return `${currentOrigin}${normalizedPath}`;
     }
 
+    function staticDemoApiRequest(path, options = {}) {
+      const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+      const method = (options.method || 'GET').toUpperCase();
+      const body = options.body ? JSON.parse(options.body) : {};
+      const headers = options.headers || {};
+      const authHeader = headers.Authorization || headers.authorization || '';
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+      const readUsers = () => {
+        try { return JSON.parse(localStorage.getItem('luxehaus_demo_users') || '[]'); } catch { return []; }
+      };
+      const writeUsers = (u) => localStorage.setItem('luxehaus_demo_users', JSON.stringify(u));
+
+      const defaultEmployees = [
+        { id: 1, name: 'Noor Fatima', age: 24, email: 'noor@luxehaus.com', salary: 85000, city: 'Karachi' },
+        { id: 2, name: 'Mehmood Manzoor', age: 26, email: 'mehmood@luxehaus.com', salary: 95000, city: 'Karachi' },
+        { id: 3, name: 'Ayesha Khan', age: 23, email: 'ayesha@luxehaus.com', salary: 75000, city: 'Lahore' }
+      ];
+      const readEmployees = () => {
+        try {
+          const raw = localStorage.getItem('luxehaus_demo_employees');
+          if (!raw) { localStorage.setItem('luxehaus_demo_employees', JSON.stringify(defaultEmployees)); return defaultEmployees; }
+          return JSON.parse(raw);
+        } catch { return defaultEmployees; }
+      };
+      const writeEmployees = (e) => localStorage.setItem('luxehaus_demo_employees', JSON.stringify(e));
+
+      const getAuthUser = () => {
+        if (!token) throw new Error('Authentication required');
+        const users = readUsers();
+        const found = users.find((u) => u.token === token);
+        if (!found) throw new Error('Invalid or expired session');
+        return found;
+      };
+
+      if (normalizedPath === '/api/register' && method === 'POST') {
+        const name = String(body.name || '').trim();
+        const email = String(body.email || '').trim().toLowerCase();
+        const password = String(body.password || '');
+        if (name.length < 2) throw new Error('Please enter your full name');
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('Invalid email address');
+        if (password.length < 6) throw new Error('Password must be at least 6 characters');
+        const users = readUsers();
+        if (users.some((u) => u.email === email)) throw new Error('User already exists');
+        const userRecord = { id: Date.now(), name, email, password, token: `demo_${Date.now()}_${Math.random().toString(36).slice(2)}` };
+        users.push(userRecord);
+        writeUsers(users);
+        return { message: 'User registered successfully', token: userRecord.token, user: { id: userRecord.id, name: userRecord.name, email: userRecord.email } };
+      }
+
+      if (normalizedPath === '/api/login' && method === 'POST') {
+        const email = String(body.email || '').trim().toLowerCase();
+        const password = String(body.password || '');
+        const users = readUsers();
+        const userRecord = users.find((u) => u.email === email && u.password === password);
+        if (!userRecord) throw new Error('Invalid email or password');
+        return { message: 'Login successful', token: userRecord.token, user: { id: userRecord.id, name: userRecord.name, email: userRecord.email } };
+      }
+
+      if ((normalizedPath === '/api/profile' || normalizedPath === '/api/me') && method === 'GET') {
+        const u = getAuthUser();
+        return { user: { id: u.id, name: u.name, email: u.email } };
+      }
+
+      if (normalizedPath === '/api/reset-password' && method === 'POST') {
+        const u = getAuthUser();
+        const email = String(body.email || '').trim().toLowerCase();
+        const newPassword = String(body.newPassword || '');
+        if (u.email !== email) throw new Error('You can only reset your own password');
+        if (newPassword.length < 6) throw new Error('Password must be at least 6 characters');
+        const users = readUsers().map((item) => item.id === u.id ? { ...item, password: newPassword } : item);
+        writeUsers(users);
+        return { message: 'Password updated successfully' };
+      }
+
+      if (normalizedPath === '/api/employees' && method === 'GET') {
+        getAuthUser();
+        return readEmployees();
+      }
+
+      if (normalizedPath === '/api/employees' && method === 'POST') {
+        getAuthUser();
+        const name = String(body.name || '').trim();
+        const email = String(body.email || '').trim().toLowerCase();
+        if (!name || !email) throw new Error('Name and email are required');
+        const employees = readEmployees();
+        const created = {
+          id: Date.now(),
+          name,
+          age: body.age === '' || body.age === null || body.age === undefined ? null : Number(body.age),
+          email,
+          salary: body.salary === '' || body.salary === null || body.salary === undefined ? null : Number(body.salary),
+          city: String(body.city || '').trim()
+        };
+        employees.unshift(created);
+        writeEmployees(employees);
+        return created;
+      }
+
+      if (normalizedPath.startsWith('/api/employees/') && (method === 'PUT' || method === 'DELETE')) {
+        getAuthUser();
+        const id = Number(normalizedPath.split('/').pop());
+        const employees = readEmployees();
+        const idx = employees.findIndex((e) => Number(e.id) === id);
+        if (idx === -1) throw new Error('Employee not found');
+        if (method === 'DELETE') {
+          employees.splice(idx, 1);
+          writeEmployees(employees);
+          return { message: 'Employee deleted' };
+        }
+        employees[idx] = {
+          ...employees[idx],
+          name: String(body.name || employees[idx].name).trim(),
+          age: body.age === '' || body.age === null || body.age === undefined ? null : Number(body.age),
+          email: String(body.email || employees[idx].email).trim().toLowerCase(),
+          salary: body.salary === '' || body.salary === null || body.salary === undefined ? null : Number(body.salary),
+          city: String(body.city || '').trim()
+        };
+        writeEmployees(employees);
+        return employees[idx];
+      }
+
+      throw new Error('Endpoint not supported in static demo mode');
+    }
+
     async function apiRequest(path, options = {}){
+      if (window.location.hostname.endsWith('github.io')) {
+        return staticDemoApiRequest(path, options);
+      }
       const { headers: customHeaders, ...restOptions } = options;
       const response = await fetch(getApiUrl(path), {
         ...restOptions,
